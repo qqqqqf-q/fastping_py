@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import argparse
 import math
+import errno
 import os
 import select
 import socket
@@ -131,6 +132,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("-l", dest="size", type=int, default=32, help="ICMP 数据负载大小 (字节)")
     parser.add_argument("-t", dest="continuous", action="store_true", help="持续发送，直到 Ctrl+C")
     parser.add_argument("--interval", type=float, default=0.2, help="两次请求之间的间隔 (秒)")
+    parser.add_argument("--concurrency", type=int, default=1, help="并发发送的最大请求数")
+    parser.add_argument("-q", "--quiet", action="store_true", help="静默模式，仅在结束时输出统计信息")
     return parser.parse_args()
 
 
@@ -175,6 +178,8 @@ WINDOWS_STATUS_MESSAGES = {
 
 
 class WindowsEchoClient:
+    supports_async = False
+
     def __init__(self, address: str, timeout_ms: int) -> None:
         if ctypes is None or wintypes is None:
             raise RuntimeError("ctypes 未就绪，无法在 Windows 上执行 ICMP")
@@ -257,6 +262,8 @@ class WindowsEchoClient:
 
 
 class RawSocketEchoClient:
+    supports_async = True
+
     def __init__(self, address: str, timeout_ms: int) -> None:
         self._address = address
         self._timeout = timeout_ms / 1000
@@ -264,9 +271,15 @@ class RawSocketEchoClient:
         self._sock = socket.socket(socket.AF_INET, socket.SOCK_RAW, proto)
         self._sock.settimeout(self._timeout)
         self._packet_id = os.getpid() & 0xFFFF
+        self._async_enabled = False
 
     def close(self) -> None:
         self._sock.close()
+
+    def enable_async(self) -> None:
+        if not self._async_enabled:
+            self._sock.setblocking(False)
+            self._async_enabled = True
 
     def ping_once(self, payload: bytes, seq: int) -> PingReply:
         start = time.perf_counter()
@@ -285,6 +298,37 @@ class RawSocketEchoClient:
                 return PingReply(address=addr[0], ttl=parsed["ttl"], rtt_ms=rtt, error=None)
             remaining = self._timeout - (recv_time - start)
         return PingReply(address="", ttl=None, rtt_ms=None, error="请求超时")
+
+    def send_echo(self, payload: bytes, seq: int) -> None:
+        packet = self._build_packet(payload, seq)
+        self._sock.sendto(packet, (self._address, 0))
+
+    def poll_replies(self, timeout: float):
+        if timeout is None:
+            timeout = 0.0
+        ready, _, _ = select.select([self._sock], [], [], max(timeout, 0.0))
+        if not ready:
+            return []
+        replies = []
+        while True:
+            try:
+                raw, addr = self._sock.recvfrom(1024)
+            except BlockingIOError:
+                break
+            except OSError as exc:
+                if exc.errno in {errno.EWOULDBLOCK, errno.EAGAIN, 10035}:
+                    break
+                raise
+            parsed = self._parse_reply(raw)
+            if not parsed:
+                continue
+            replies.append(
+                (
+                    parsed["seq"],
+                    PingReply(address=addr[0], ttl=parsed["ttl"], rtt_ms=None, error=None),
+                )
+            )
+        return replies
 
     def _build_packet(self, payload: bytes, seq: int) -> bytes:
         header = struct.pack("!BBHHH", 8, 0, 0, self._packet_id, seq)
@@ -330,7 +374,26 @@ def print_header(target: str, address: str, size: int) -> None:
     print(f"正在 Ping {target} [{address}] 具有 {size} 字节的数据:\n")
 
 
-def emit_reply(reply: PingReply, size: int) -> None:
+def print_quiet_header(target: str, address: str, args: argparse.Namespace, async_mode: bool) -> None:
+    mode = "异步" if async_mode else "同步"
+    concurrency = args.concurrency if async_mode else 1
+    lines = [
+        f"目标: {target} [{address}]",
+        f"负载: {args.size} 字节",
+        f"超时: {args.timeout_ms}ms",
+        f"模式: {mode}, 并发={concurrency}",
+        f"间隔: {format_decimal(args.interval * 1000)}ms",
+        "静默模式: 输出仅限统计信息",
+    ]
+    print("配置概览:")
+    for line in lines:
+        print(f"    {line}")
+    print()
+
+
+def emit_reply(reply: PingReply, size: int, quiet: bool) -> None:
+    if quiet:
+        return
     if reply.error:
         print(reply.error + "。")
         return
@@ -339,8 +402,11 @@ def emit_reply(reply: PingReply, size: int) -> None:
     print(f"来自 {reply.address} 的回复: 字节={size} {rtt}{ttl}")
 
 
-def run_ping(client, target: str, address: str, args: argparse.Namespace, stats: PingStats) -> None:
-    print_header(target, address, args.size)
+def run_sequential_ping(client, target: str, address: str, args: argparse.Namespace, stats: PingStats) -> None:
+    if args.quiet:
+        print_quiet_header(target, address, args, async_mode=False)
+    else:
+        print_header(target, address, args.size)
     sequence = 0
     try:
         while True:
@@ -348,11 +414,12 @@ def run_ping(client, target: str, address: str, args: argparse.Namespace, stats:
             if stats.started_at is None:
                 stats.mark_start()
             payload = prepare_payload(args.size, sequence)
+            icmp_seq = sequence & 0xFFFF
             stats.sent += 1
-            reply = client.ping_once(payload, sequence)
+            reply = client.ping_once(payload, icmp_seq)
             if not reply.error and reply.rtt_ms is not None:
                 stats.record_success(reply.rtt_ms)
-            emit_reply(reply, args.size)
+            emit_reply(reply, args.size, args.quiet)
             if not args.continuous and sequence >= args.count:
                 break
             time.sleep(max(args.interval, 0.0))
@@ -364,9 +431,120 @@ def run_ping(client, target: str, address: str, args: argparse.Namespace, stats:
         print_summary(target, address, stats)
 
 
+def run_async_ping(client, target: str, address: str, args: argparse.Namespace, stats: PingStats) -> None:
+    if not getattr(client, "supports_async", False):
+        raise RuntimeError("当前客户端不支持异步模式")
+    if args.quiet:
+        print_quiet_header(target, address, args, async_mode=True)
+    else:
+        print_header(target, address, args.size)
+    timeout_s = max(args.timeout_ms / 1000, 0.0)
+    send_interval = max(args.interval, 0.0)
+    inflight: dict[int, list[float]] = {}
+    inflight_total = 0
+    sequence = 0
+    last_send = 0.0
+    stats.mark_start()
+    client.enable_async()  # type: ignore[attr-defined]
+    try:
+        while True:
+            now = time.perf_counter()
+            # 发送新的请求，尊重并发上限与发包间隔
+            while (
+                (args.continuous or sequence < args.count)
+                and inflight_total < args.concurrency
+                and (send_interval == 0.0 or now - last_send >= send_interval)
+            ):
+                sequence += 1
+                payload = prepare_payload(args.size, sequence)
+                icmp_seq = sequence & 0xFFFF
+                stats.sent += 1
+                client.send_echo(payload, icmp_seq)  # type: ignore[attr-defined]
+                inflight.setdefault(icmp_seq, []).append(now)
+                inflight_total += 1
+                last_send = now
+                if send_interval > 0.0:
+                    break
+                now = time.perf_counter()
+
+            if inflight_total == 0 and not (args.continuous or sequence < args.count):
+                break
+
+            # 计算等待时间，用于等待响应或下一次发送窗口
+            wait_until_next_send = 0.0
+            if (
+                send_interval > 0.0
+                and (args.continuous or sequence < args.count)
+                and inflight_total < args.concurrency
+            ):
+                wait_until_next_send = max(0.0, (last_send + send_interval) - now)
+            poll_timeout = timeout_s if timeout_s > 0 else 0.0
+            if send_interval > 0.0:
+                poll_timeout = min(
+                    poll_timeout if poll_timeout > 0 else timeout_s,
+                    wait_until_next_send if wait_until_next_send > 0 else poll_timeout,
+                )
+            if send_interval == 0.0:
+                poll_timeout = min(poll_timeout if poll_timeout > 0 else timeout_s, 0.01)
+            poll_timeout = max(poll_timeout, 0.0)
+
+            replies = client.poll_replies(poll_timeout)  # type: ignore[attr-defined]
+            recv_time = time.perf_counter()
+            for seq_id, reply in replies:
+                queue = inflight.get(seq_id)
+                if not queue:
+                    continue
+                sent_at = queue.pop(0)
+                inflight_total = max(inflight_total - 1, 0)
+                if not queue:
+                    inflight.pop(seq_id, None)
+                rtt_ms = (recv_time - sent_at) * 1000
+                reply.rtt_ms = rtt_ms
+                stats.record_success(rtt_ms)
+                emit_reply(reply, args.size, args.quiet)
+
+            # 检查是否存在超时请求
+            now = time.perf_counter()
+            if inflight_total > 0:
+                for seq_id in list(inflight.keys()):
+                    queue = inflight.get(seq_id)
+                    if not queue:
+                        inflight.pop(seq_id, None)
+                        continue
+                    expired = False
+                    while queue and (timeout_s == 0.0 or now - queue[0] >= timeout_s):
+                        queue.pop(0)
+                        inflight_total = max(inflight_total - 1, 0)
+                        expired = True
+                        if not args.quiet:
+                            print("请求超时。")
+                    if not queue:
+                        inflight.pop(seq_id, None)
+
+    except KeyboardInterrupt:
+        print()
+    finally:
+        stats.mark_end()
+        client.close()
+        print_summary(target, address, stats)
+
+
+def run_ping(client, target: str, address: str, args: argparse.Namespace, stats: PingStats) -> None:
+    if args.concurrency < 1:
+        raise ValueError("并发数必须至少为 1")
+    async_capable = getattr(client, "supports_async", False)
+    should_async = async_capable and (args.concurrency > 1 or args.interval <= 0.0)
+    if should_async:
+        run_async_ping(client, target, address, args, stats)
+    else:
+        run_sequential_ping(client, target, address, args, stats)
+
+
 def print_summary(target: str, address: str, stats: PingStats) -> None:
     print(f"Ping 统计信息 ({target} [{address}]):")
-    print(f"    数据包: 已发送 = {stats.sent}, 已接收 = {stats.received}, 丢失 = {stats.lost} ({stats.loss_percent:.0f}% 丢失)")
+    print(
+        f"    数据包: 已发送 = {stats.sent}, 已接收 = {stats.received}, 丢失 = {stats.lost} ({stats.loss_percent:.3f}% 丢失)"
+    )
     duration = stats.duration
     if duration:
         total_ms = format_decimal(duration * 1000)
