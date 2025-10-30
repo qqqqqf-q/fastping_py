@@ -44,8 +44,19 @@ class PingStats:
         self._jitter: Optional[float] = None
         self.started_at: Optional[float] = None
         self.finished_at: Optional[float] = None
+        self.bytes_sent = 0
+        self.bytes_received = 0
 
-    def record_success(self, rtt_ms: float) -> None:
+    @staticmethod
+    def _packet_size(payload_size: int) -> int:
+        icmp_header = 8
+        ip_header = 20
+        return payload_size + icmp_header + ip_header
+
+    def record_send(self, payload_size: int) -> None:
+        self.bytes_sent += self._packet_size(payload_size)
+
+    def record_success(self, rtt_ms: float, payload_size: int) -> None:
         self.received += 1
         self._rtt_sum += rtt_ms
         self.rtt_min = rtt_ms if self.rtt_min is None else min(self.rtt_min, rtt_ms)
@@ -54,6 +65,7 @@ class PingStats:
         self._mean += delta / self.received
         delta2 = rtt_ms - self._mean
         self._m2 += delta * delta2
+        self.bytes_received += self._packet_size(payload_size)
         if self._last_rtt is not None:
             diff = abs(rtt_ms - self._last_rtt)
             if self._jitter is None:
@@ -153,6 +165,20 @@ def prepare_payload(size: int, sequence: int) -> bytes:
 def format_decimal(value: float) -> str:
     text = f"{value:.2f}"
     return text.rstrip("0").rstrip(".")
+
+
+def format_bytes(num: int) -> str:
+    if num <= 0:
+        return "0B"
+    units = ["B", "KiB", "MiB", "GiB", "TiB"]
+    size = float(num)
+    for unit in units:
+        if size < 1024 or unit == units[-1]:
+            if unit == "B":
+                return f"{int(size)}{unit}"
+            return f"{format_decimal(size)}{unit}"
+        size /= 1024
+    return f"{format_decimal(size)}TiB"
 
 
 WINDOWS_STATUS_MESSAGES = {
@@ -416,9 +442,10 @@ def run_sequential_ping(client, target: str, address: str, args: argparse.Namesp
             payload = prepare_payload(args.size, sequence)
             icmp_seq = sequence & 0xFFFF
             stats.sent += 1
+            stats.record_send(args.size)
             reply = client.ping_once(payload, icmp_seq)
             if not reply.error and reply.rtt_ms is not None:
-                stats.record_success(reply.rtt_ms)
+                stats.record_success(reply.rtt_ms, args.size)
             emit_reply(reply, args.size, args.quiet)
             if not args.continuous and sequence >= args.count:
                 break
@@ -459,6 +486,7 @@ def run_async_ping(client, target: str, address: str, args: argparse.Namespace, 
                 payload = prepare_payload(args.size, sequence)
                 icmp_seq = sequence & 0xFFFF
                 stats.sent += 1
+                stats.record_send(args.size)
                 client.send_echo(payload, icmp_seq)  # type: ignore[attr-defined]
                 inflight.setdefault(icmp_seq, []).append(now)
                 inflight_total += 1
@@ -500,7 +528,7 @@ def run_async_ping(client, target: str, address: str, args: argparse.Namespace, 
                     inflight.pop(seq_id, None)
                 rtt_ms = (recv_time - sent_at) * 1000
                 reply.rtt_ms = rtt_ms
-                stats.record_success(rtt_ms)
+                stats.record_success(rtt_ms, args.size)
                 emit_reply(reply, args.size, args.quiet)
 
             # 检查是否存在超时请求
@@ -546,6 +574,9 @@ def print_summary(target: str, address: str, stats: PingStats) -> None:
         f"    数据包: 已发送 = {stats.sent}, 已接收 = {stats.received}, 丢失 = {stats.lost} ({stats.loss_percent:.3f}% 丢失)"
     )
     duration = stats.duration
+    total_bytes_sent = stats.bytes_sent
+    total_bytes_received = stats.bytes_received
+    total_bytes = total_bytes_sent + total_bytes_received
     if duration:
         total_ms = format_decimal(duration * 1000)
         print("性能汇总:")
@@ -558,6 +589,19 @@ def print_summary(target: str, address: str, stats: PingStats) -> None:
             receive_rate = stats.receive_rate or 0.0
             print(f"    平均成功速率 = {format_decimal(receive_rate)} 次/秒")
             print(f"    平均成功间隔 = {format_decimal((duration / stats.received) * 1000)}ms")
+    if total_bytes > 0:
+        print("流量统计:")
+        print(f"    发送数据量 = {format_bytes(total_bytes_sent)}")
+        print(f"    接收数据量 = {format_bytes(total_bytes_received)}")
+        print(f"    总计 = {format_bytes(total_bytes)}")
+    if duration and total_bytes > 0:
+        up_mbps = (total_bytes_sent * 8) / duration / 1_000_000
+        down_mbps = (total_bytes_received * 8) / duration / 1_000_000
+        total_mbps = (total_bytes * 8) / duration / 1_000_000
+        print("带宽估计:")
+        print(f"    上行均速 = {format_decimal(up_mbps)} Mbps")
+        print(f"    下行均速 = {format_decimal(down_mbps)} Mbps")
+        print(f"    总体均速 = {format_decimal(total_mbps)} Mbps")
     if stats.received == 0:
         return
     jitter_details = []
