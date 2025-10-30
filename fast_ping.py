@@ -146,6 +146,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--interval", type=float, default=0.2, help="两次请求之间的间隔 (秒)")
     parser.add_argument("--concurrency", type=int, default=1, help="并发发送的最大请求数")
     parser.add_argument("-q", "--quiet", action="store_true", help="静默模式，仅在结束时输出统计信息")
+    parser.add_argument("-v", "--verbose", action="store_true", help="显示扩展统计信息")
     return parser.parse_args()
 
 
@@ -455,7 +456,7 @@ def run_sequential_ping(client, target: str, address: str, args: argparse.Namesp
     finally:
         stats.mark_end()
         client.close()
-        print_summary(target, address, stats)
+        print_summary(target, address, stats, args.verbose)
 
 
 def run_async_ping(client, target: str, address: str, args: argparse.Namespace, stats: PingStats) -> None:
@@ -554,7 +555,7 @@ def run_async_ping(client, target: str, address: str, args: argparse.Namespace, 
     finally:
         stats.mark_end()
         client.close()
-        print_summary(target, address, stats)
+        print_summary(target, address, stats, args.verbose)
 
 
 def run_ping(client, target: str, address: str, args: argparse.Namespace, stats: PingStats) -> None:
@@ -568,11 +569,20 @@ def run_ping(client, target: str, address: str, args: argparse.Namespace, stats:
         run_sequential_ping(client, target, address, args, stats)
 
 
-def print_summary(target: str, address: str, stats: PingStats) -> None:
+def print_summary(target: str, address: str, stats: PingStats, verbose: bool) -> None:
     print(f"Ping 统计信息 ({target} [{address}]):")
     print(
         f"    数据包: 已发送 = {stats.sent}, 已接收 = {stats.received}, 丢失 = {stats.lost} ({stats.loss_percent:.3f}% 丢失)"
     )
+    if not verbose:
+        if stats.received == 0:
+            return
+        rtt_min = format_decimal(stats.rtt_min or 0.0)
+        rtt_max = format_decimal(stats.rtt_max or 0.0)
+        rtt_avg = format_decimal(stats.rtt_avg or 0.0)
+        print("往返行程的估计时间(毫秒):")
+        print(f"    最短 = {rtt_min}ms, 最长 = {rtt_max}ms, 平均 = {rtt_avg}ms")
+        return
     duration = stats.duration
     total_bytes_sent = stats.bytes_sent
     total_bytes_received = stats.bytes_received
